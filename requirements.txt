@@ -1,0 +1,43 @@
+# FRIDAY - Local-First Voice AI Agent
+# Python 3.10+
+
+# Core dependencies
+python-dotenv>=1.0.0
+
+# LiveKit Agent Framework
+livekit>=0.8.0
+livekit-agents>=0.15.0
+livekit-plugins-silero>=0.7.0
+
+# Speech Processing
+faster-whisper>=0.10.0
+piper-tts>=1.2.0
+librosa>=0.10.0
+numpy>=1.24.0
+soundfile>=0.12.0
+pydub>=0.25.0  # For MP3 decoding (ElevenLabs TTS)
+
+# LLM - Ollama (HTTP API communication)
+httpx>=0.24.0
+requests>=2.31.0
+
+# Memory and Vector DBs
+chromadb>=0.4.0  # Chroma DB for vector storage
+
+# LangGraph for agentic workflows
+langgraph>=0.0.30
+langchain-core>=0.1.0
+
+# Utilities
+pydantic>=2.0.0
+dataclasses-json>=0.5.0
+
+# Logging and Monitoring
+python-json-logger>=2.0.0
+
+# Development
+pytest>=7.4.0
+pytest-asyncio>=0.21.0
+black>=23.0.0
+pylint>=2.17.0
+mypy>=1.4.0
