@@ -39,6 +39,27 @@ from friday.memory import SessionMemory
 from friday.tools.generic_tools import GENERIC_TOOLS, TOOL_DESCRIPTIONS
 
 
+# ============================================================================
+# Decision Types (Phase 2: Explicit Agent Decisions)
+# ============================================================================
+from enum import Enum
+
+class DecisionType(str, Enum):
+    """Explicit agent decision types for inspectable/testable behavior."""
+    RESPOND_DIRECT = "respond_direct"  # Answer without tools
+    CALL_TOOL = "call_tool"            # Use a tool
+    ASK_CLARIFY = "ask_clarify"        # Need more info from user
+    FAIL_SAFE = "fail_safe"            # Error recovery
+
+
+class MemoryAction(str, Enum):
+    """Memory write governance (Phase 1: MemoryGate)."""
+    STORE_FACT = "store_fact"          # Stable user fact
+    STORE_PREFERENCE = "store_pref"    # User preference
+    STORE_TASK = "store_task"          # Unresolved task/reminder
+    SKIP = "skip"                       # Don't store (default)
+
+
 class AgentState(TypedDict):
     """State passed through the graph nodes."""
     # Input
@@ -53,6 +74,14 @@ class AgentState(TypedDict):
     tool_results: List[Dict[str, Any]]
     iteration: int
     forced_tool: bool  # True when we injected a heuristic tool call
+    
+    # Decision tracking (Phase 2)
+    decision_type: Optional[str]    # DecisionType value
+    decision_reason: Optional[str]  # Why this decision was made
+    
+    # Memory governance (Phase 1)
+    memory_action: Optional[str]    # MemoryAction value
+    memory_content: Optional[str]   # What to store (if any)
     
     # Output
     final_response: Optional[str]
@@ -92,6 +121,7 @@ class FridayAgentGraph:
         self._llm = None
         self._session_memory = None
         self._vector_store = None
+        self._memory_manager = None
         self._graph = None
         self._compiled_graph = None
     
@@ -127,6 +157,18 @@ class FridayAgentGraph:
             )
             await self._vector_store.initialize()
             logger.info(f"Vector store initialized: {self._vector_store.count()} documents")
+
+            # New governed memory manager (type-specific collections + filters)
+            try:
+                from friday.memory.manager import MemoryManager
+                self._memory_manager = MemoryManager(
+                    persist_path=self.config.vector.chroma_path,
+                    embedding_model=self.config.vector.embedding_model,
+                )
+                logger.info("Governed MemoryManager initialized")
+            except Exception as e:
+                self._memory_manager = None
+                logger.warning(f"MemoryManager unavailable (falling back to VectorStore): {e}")
         
         # Build and compile graph
         self._build_graph()
@@ -207,15 +249,47 @@ class FridayAgentGraph:
         """
         query = state["user_message"]
         retrieved = []
-        
-        if self._vector_store and self.config.vector.enabled:
+
+        # Prefer governed MemoryManager retrieval (mandatory filters per type)
+        if self._memory_manager and self.config.vector.enabled:
             try:
-                results = await self._vector_store.search(
-                    query=query,
-                    k=self.config.vector.top_k,
+                top_k = max(1, int(self.config.vector.top_k))
+                # Single embedding call across all types (efficient)
+                recs = await asyncio.to_thread(
+                    self._memory_manager.query_memory_all_types,
+                    query,
+                    n_results_per_type=max(1, top_k // 5 + 1),
                 )
+                out = []
+                for r in recs:
+                    out.append({
+                        "id": r.id,
+                        "text": r.content,
+                        "metadata": {
+                            "type": r.type,
+                            "source": r.source,
+                            "confidence": r.confidence,
+                            "status": r.status,
+                            "locked": r.locked,
+                            "version": r.version,
+                            "parent_id": r.parent_id,
+                            "created_at": r.created_at.isoformat(),
+                            "last_used_at": r.last_used_at.isoformat() if r.last_used_at else None,
+                            "tags": r.tags,
+                        },
+                        "distance": None,
+                    })
+                retrieved = out[:top_k]
+                logger.debug(f"Retrieve(MemoryManager): found {len(retrieved)} memories")
+            except Exception as e:
+                logger.warning(f"MemoryManager retrieval failed: {e}")
+
+        # Fallback to legacy VectorStore
+        if not retrieved and self._vector_store and self.config.vector.enabled:
+            try:
+                results = await self._vector_store.search(query=query, k=self.config.vector.top_k)
                 retrieved = results
-                logger.debug(f"Retrieve: found {len(results)} relevant documents")
+                logger.debug(f"Retrieve(VectorStore): found {len(results)} relevant documents")
             except Exception as e:
                 logger.warning(f"Vector search failed: {e}")
         
@@ -269,9 +343,21 @@ class FridayAgentGraph:
                     plan = fallback_plan
                     state = {**state, "forced_tool": True}
             
+            # =========== Phase 2: Set explicit decision type ===========
+            if plan:
+                decision_type = DecisionType.CALL_TOOL.value
+                decision_reason = f"Calling tool: {plan.get('tool')}"
+            else:
+                decision_type = DecisionType.RESPOND_DIRECT.value
+                decision_reason = "Direct response, no tool needed"
+            
+            logger.info(f"Decision: {decision_type} | Reason: {decision_reason}")
+            
             return {
                 **state,
                 "plan": plan,
+                "decision_type": decision_type,
+                "decision_reason": decision_reason,
                 "final_response": None if plan else draft,
             }
         
@@ -280,6 +366,8 @@ class FridayAgentGraph:
             return {
                 **state,
                 "plan": None,
+                "decision_type": DecisionType.FAIL_SAFE.value,
+                "decision_reason": f"Error: {str(e)}",
                 "error": str(e),
                 "final_response": "I encountered an error while processing your request.",
             }
@@ -397,16 +485,68 @@ class FridayAgentGraph:
         if response:
             self._session_memory.add_message("assistant", response)
         
-        # Optionally save to vector store (for future recall)
+        # =====================================================================
+        # Memory Gate (Phase 1): Only store valuable memories
+        # =====================================================================
+        memory_action, memory_content = self._evaluate_memory_gate(
+            user_msg=state["user_message"],
+            assistant_response=response,
+            tool_results=state.get("tool_results", []),
+        )
+        
         if self._vector_store and self.config.vector.enabled:
-            try:
-                # Save conversation turn for future retrieval
-                await self._vector_store.upsert(
-                    text=f"User: {state['user_message']}\nAssistant: {response}",
-                    metadata={"type": "conversation"},
-                )
-            except Exception as e:
-                logger.warning(f"Failed to save to vector store: {e}")
+            if memory_action != MemoryAction.SKIP and memory_content:
+                try:
+                    stored = False
+
+                    if self._memory_manager:
+                        from friday.memory.models import MemoryRecord
+                        from datetime import datetime, timezone
+
+                        action_to_type = {
+                            MemoryAction.STORE_FACT: "fact",
+                            MemoryAction.STORE_PREFERENCE: "preference",
+                            MemoryAction.STORE_TASK: "context",
+                        }
+
+                        mem_type = action_to_type.get(memory_action)
+                        if mem_type:
+                            rec = MemoryRecord(
+                                id="",
+                                content=memory_content,
+                                type=mem_type,
+                                source="agent",
+                                confidence=0.7,
+                                status="active",
+                                locked=False,
+                                version=1,
+                                parent_id=None,
+                                created_at=datetime.now(tz=timezone.utc),
+                                last_used_at=None,
+                                tags=["memory_gate"],
+                            )
+                            _ = await asyncio.to_thread(
+                                self._memory_manager.add_memory,
+                                rec,
+                                requested_by="agent_graph",
+                                reason="memory_gate",
+                            )
+                            stored = True
+                            logger.info(f"MemoryGate: stored [{mem_type}] '{memory_content[:50]}...'")
+
+                    if not stored:
+                        await self._vector_store.upsert(
+                            text=memory_content,
+                            metadata={
+                                "type": memory_action.value,
+                                "source": "conversation",
+                            },
+                        )
+                        logger.info(f"MemoryGate: stored (legacy) [{memory_action.value}] '{memory_content[:50]}...'")
+                except Exception as e:
+                    logger.warning(f"Failed to save to vector store: {e}")
+            else:
+                logger.debug(f"MemoryGate: skipped (action={memory_action.value})")
         
         logger.debug(f"Respond: {response[:100]}...")
         
@@ -786,6 +926,77 @@ class FridayAgentGraph:
         
         return None
     
+    def _evaluate_memory_gate(
+        self,
+        user_msg: str,
+        assistant_response: str,
+        tool_results: List[Dict[str, Any]],
+    ) -> tuple:
+        """
+        Phase 1: Memory Gate - Decide if and what to store.
+        
+        Only stores:
+        - Stable user facts (name, location, job, etc.)
+        - Repeated preferences
+        - Unresolved tasks/reminders
+        
+        Returns:
+            (MemoryAction, content_to_store or None)
+        """
+        text_lower = user_msg.lower()
+        
+        # === FACT DETECTION: User identity/profile info ===
+        fact_patterns = [
+            (r"my name is ([\w\s]+)", "User's name is {}"),
+            (r"i'?m ([\w\s]+)", "User is {}"),  # "I'm John" or "Im a developer"
+            (r"i live in ([\w\s,]+)", "User lives in {}"),
+            (r"i work (?:at|for) ([\w\s]+)", "User works at {}"),
+            (r"i'?m? from ([\w\s,]+)", "User is from {}"),
+            (r"my (?:job|profession|occupation) is ([\w\s]+)", "User's job is {}"),
+            (r"i am (\d+)(?: years old)?", "User is {} years old"),
+            (r"my email is ([\w@.]+)", "User's email is {}"),
+            (r"my birthday is ([\w\s,\d]+)", "User's birthday is {}"),
+        ]
+        
+        import re
+        for pattern, template in fact_patterns:
+            match = re.search(pattern, text_lower)
+            if match:
+                content = template.format(match.group(1).strip())
+                logger.debug(f"MemoryGate: detected FACT - {content}")
+                return (MemoryAction.STORE_FACT, content)
+        
+        # === PREFERENCE DETECTION: User likes/dislikes ===
+        preference_keywords = [
+            "i prefer", "i like", "i love", "i hate", "i don't like",
+            "i always", "i never", "i usually", "my favorite",
+            "please always", "please never", "don't ever", "always use",
+        ]
+        
+        for keyword in preference_keywords:
+            if keyword in text_lower:
+                # Store the full user statement as preference
+                content = f"User preference: {user_msg.strip()}"
+                logger.debug(f"MemoryGate: detected PREFERENCE")
+                return (MemoryAction.STORE_PREFERENCE, content)
+        
+        # === TASK DETECTION: Reminders, todos, unresolved actions ===
+        task_keywords = [
+            "remind me", "don't forget", "todo", "to do", "to-do",
+            "remember to", "i need to", "i have to", "i should",
+            "schedule", "appointment", "meeting",
+        ]
+        
+        for keyword in task_keywords:
+            if keyword in text_lower:
+                content = f"Task: {user_msg.strip()}"
+                logger.debug(f"MemoryGate: detected TASK")
+                return (MemoryAction.STORE_TASK, content)
+        
+        # === DEFAULT: Skip storage ===
+        logger.debug("MemoryGate: no storage trigger detected, skipping")
+        return (MemoryAction.SKIP, None)
+    
     # -------------------------------------------------------------------------
     # Public API
     # -------------------------------------------------------------------------
@@ -813,6 +1024,12 @@ class FridayAgentGraph:
             "final_response": None,
             "error": None,
             "forced_tool": False,
+            # Phase 2: Decision tracking
+            "decision_type": None,
+            "decision_reason": None,
+            # Phase 1: Memory governance
+            "memory_action": None,
+            "memory_content": None,
         }
         
         try:
