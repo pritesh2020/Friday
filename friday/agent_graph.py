@@ -33,7 +33,7 @@ except ImportError:
 
 # Import FRIDAY components
 from friday.config import get_config, FridayConfig
-from friday.llm import OllamaLLM, HybridLLM
+from friday.llm import create_llm, HybridLLM
 from friday.llm.base import Message
 from friday.memory import SessionMemory
 from friday.tools.generic_tools import GENERIC_TOOLS, TOOL_DESCRIPTIONS
@@ -105,9 +105,12 @@ class FridayAgentGraph:
         
         logger.info("Initializing FridayAgentGraph...")
         
-        # Initialize LLM
-        ollama = OllamaLLM(self.config.ollama)
-        self._llm = HybridLLM(primary=ollama, secondary=None)
+        # Initialize LLM (Factory based on config)
+        primary_llm = create_llm(self.config)
+        
+        # Determine if we want hybrid fallback (e.g. OpenAI -> Ollama fallback)
+        # For now, we trust the configured platform.
+        self._llm = HybridLLM(primary=primary_llm, secondary=None)
         
         # Initialize session memory
         self._session_memory = SessionMemory(
